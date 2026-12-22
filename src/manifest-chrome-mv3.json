@@ -18,45 +18,6 @@
     "content_security_policy": {
         "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src * data:; connect-src *; navigate-to 'self' https://darkreader.org/* https://github.com/darkreader/darkreader/blob/main/CONTRIBUTING.md https://github.com/darkreader/darkreader https://twitter.com/darkreaderapp; media-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'"
     },
-    "content_scripts": [
-        {
-            "matches": [
-                "<all_urls>"
-            ],
-            "js": [
-                "inject/proxy.js"
-            ],
-            "run_at": "document_start",
-            "all_frames": true,
-            "match_about_blank": true,
-            "world": "MAIN"
-        },
-        {
-            "matches": [
-                "<all_urls>"
-            ],
-            "js": [
-                "inject/fallback.js",
-                "inject/index.js"
-            ],
-            "run_at": "document_start",
-            "all_frames": true,
-            "match_about_blank": true,
-            "world": "ISOLATED"
-        },
-        {
-            "matches": [
-                "<all_urls>"
-            ],
-            "js": [
-                "inject/color-scheme-watcher.js"
-            ],
-            "run_at": "document_idle",
-            "all_frames": false,
-            "match_about_blank": false,
-            "world": "ISOLATED"
-        }
-    ],
     "permissions": [
         "alarms",
         "fontSettings",

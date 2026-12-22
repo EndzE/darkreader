@@ -32,13 +32,24 @@ const scriptId = generateUID();
 
 const CONNECTION_TIMEOUT = 1000;
 const CONNECTION_RETRIES = 10;
+const EARLY_FALLBACK_GUARD_MS = 400;
 let didConnect = false;
 let connectionRetries = 0;
 let connectionTimeoutId = 0;
+let earlyFallbackGuardId = 0;
+let earlyDarkThemeDetected = false;
+
+function stopEarlyFallbackGuard() {
+    if (earlyFallbackGuardId) {
+        clearTimeout(earlyFallbackGuardId);
+        earlyFallbackGuardId = 0;
+    }
+}
 
 function cleanup() {
     unloaded = true;
     stopConnectionRetry();
+    stopEarlyFallbackGuard();
     removeEventListener('pagehide', onPageHide);
     removeEventListener('freeze', onFreeze);
     removeEventListener('resume', onResume);
@@ -106,6 +117,7 @@ function onMessage(message: MessageBGtoCS | MessageUItoCS | DebugMessageBGtoCS) 
     if ((message as MessageBGtoCS).scriptId === scriptId) {
         didConnect = true;
         stopConnectionRetry();
+        stopEarlyFallbackGuard();
     }
 
     logInfoCollapsed(`onMessage[${message.type}]`, message);
@@ -113,53 +125,94 @@ function onMessage(message: MessageBGtoCS | MessageUItoCS | DebugMessageBGtoCS) 
         case MessageTypeBGtoCS.ADD_CSS_FILTER:
         case MessageTypeBGtoCS.ADD_STATIC_THEME: {
             const {css, detectDarkTheme, detectorHints} = message.data;
-            removeDynamicTheme();
-            createOrUpdateStyle(css, message.type === MessageTypeBGtoCS.ADD_STATIC_THEME ? 'static' : 'filter');
-            writeEnabledForHost(true);
+            const styleType = message.type === MessageTypeBGtoCS.ADD_STATIC_THEME ? 'static' : 'filter';
+            const apply = () => {
+                removeDynamicTheme();
+                createOrUpdateStyle(css, styleType);
+                writeEnabledForHost(true);
+            };
             if (detectDarkTheme) {
+                if (earlyDarkThemeDetected) {
+                    removeDynamicTheme();
+                    removeStyle();
+                    onDarkThemeDetected();
+                    break;
+                }
                 runDarkThemeDetector((hasDarkTheme) => {
                     if (hasDarkTheme) {
+                        removeDynamicTheme();
                         removeStyle();
                         onDarkThemeDetected();
+                    } else {
+                        apply();
                     }
                 }, detectorHints);
+            } else {
+                apply();
             }
             break;
         }
         case MessageTypeBGtoCS.ADD_SVG_FILTER: {
             const {css, svgMatrix, svgReverseMatrix, detectDarkTheme, detectorHints} = message.data;
-            removeDynamicTheme();
-            createOrUpdateSVGFilter(svgMatrix, svgReverseMatrix);
-            createOrUpdateStyle(css, 'filter');
-            writeEnabledForHost(true);
+            const apply = () => {
+                removeDynamicTheme();
+                createOrUpdateSVGFilter(svgMatrix, svgReverseMatrix);
+                createOrUpdateStyle(css, 'filter');
+                writeEnabledForHost(true);
+            };
             if (detectDarkTheme) {
+                if (earlyDarkThemeDetected) {
+                    removeDynamicTheme();
+                    removeStyle();
+                    removeSVGFilter();
+                    onDarkThemeDetected();
+                    break;
+                }
                 runDarkThemeDetector((hasDarkTheme) => {
                     if (hasDarkTheme) {
+                        removeDynamicTheme();
                         removeStyle();
                         removeSVGFilter();
                         onDarkThemeDetected();
+                    } else {
+                        apply();
                     }
                 }, detectorHints);
+            } else {
+                apply();
             }
             break;
         }
         case MessageTypeBGtoCS.ADD_DYNAMIC_THEME: {
             const {theme, fixes, isIFrame, detectDarkTheme, detectorHints} = message.data;
             removeStyle();
-            createOrUpdateDynamicTheme(theme, fixes, isIFrame);
-            writeEnabledForHost(true);
+            const apply = () => {
+                createOrUpdateDynamicTheme(theme, fixes, isIFrame);
+                writeEnabledForHost(true);
+                if (__TEST__) {
+                    darkReaderDynamicThemeStateForTesting = 'ready';
+                    sendMessageForTesting('darkreader-dynamic-theme-ready');
+                    sendMessageForTesting(`darkreader-dynamic-theme-ready-${document.location.pathname}`);
+                }
+            };
             if (detectDarkTheme) {
+                if (earlyDarkThemeDetected) {
+                    removeDynamicTheme();
+                    onDarkThemeDetected();
+                    break;
+                }
+                // Detect BEFORE creating 13 dynamic stylesheets + parsing all page CSS!
+                // Lightweight fallback.js (if present) stays as the anti-flash guard until detection finishes.
                 runDarkThemeDetector((hasDarkTheme) => {
                     if (hasDarkTheme) {
                         removeDynamicTheme();
                         onDarkThemeDetected();
+                    } else {
+                        apply();
                     }
                 }, detectorHints);
-            }
-            if (__TEST__) {
-                darkReaderDynamicThemeStateForTesting = 'ready';
-                sendMessageForTesting('darkreader-dynamic-theme-ready');
-                sendMessageForTesting(`darkreader-dynamic-theme-ready-${document.location.pathname}`);
+            } else {
+                apply();
             }
             break;
         }
@@ -231,6 +284,24 @@ if (!isPictureInPicture) {
 chrome.runtime.onMessage.addListener(onMessage);
 sendConnectionOrResumeMessage(MessageTypeCStoBG.DOCUMENT_CONNECT);
 scheduleConnectionRetry();
+
+// SW-independent fallback guard: if the MV3 service worker is stalled (e.g. heavy SSD I/O),
+// don't leave fallback.js dark CSS stuck on an already-dark page.
+if (__CHROMIUM_MV3__ && window === window.top && document.querySelector('.darkreader--fallback')) {
+    earlyFallbackGuardId = setTimeout(() => {
+        earlyFallbackGuardId = 0;
+        if (didConnect || unloaded) {
+            return;
+        }
+        runDarkThemeDetector((hasDarkTheme) => {
+            if (!didConnect && !unloaded && hasDarkTheme) {
+                earlyDarkThemeDetected = true;
+                removeDynamicTheme();
+                writeEnabledForHost(false);
+            }
+        }, []);
+    }, EARLY_FALLBACK_GUARD_MS);
+}
 
 function onPageHide(e: PageTransitionEvent) {
     if (e.persisted === false) {

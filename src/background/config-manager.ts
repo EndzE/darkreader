@@ -12,6 +12,10 @@ import UserStorage from './user-storage';
 import {logWarn} from './utils/log';
 import {readText} from './utils/network';
 
+declare const __CHROMIUM_MV3__: boolean;
+
+const CONFIG_SESSION_CACHE_KEY = '__darkreader_config_session_cache__';
+
 const CONFIG_URLs = {
     darkSites: {
         remote: `${CONFIG_URL_BASE}/dark-sites.config`,
@@ -54,6 +58,7 @@ interface Config extends LocalConfig {
 
 export default class ConfigManager {
     private static DARK_SITES_INDEX: URLTemplateIndex | null;
+    private static DARK_SITES_TEMPLATES: string[] = [];
     static DETECTOR_HINTS_INDEX: SiteFixesIndex | null;
     static DETECTOR_HINTS_RAW: string | null;
     static DYNAMIC_THEME_FIXES_INDEX: SiteFixesIndex | null;
@@ -171,12 +176,52 @@ export default class ConfigManager {
         ConfigManager.handleStaticThemes();
     }
 
+    private static async readSessionCache(): Promise<typeof ConfigManager.raw | null> {
+        if (!__CHROMIUM_MV3__ || !chrome.storage?.session) {
+            return null;
+        }
+        return new Promise((resolve) => {
+            chrome.storage.session.get(CONFIG_SESSION_CACHE_KEY, (data) => {
+                if (chrome.runtime.lastError || !data || !data[CONFIG_SESSION_CACHE_KEY]) {
+                    resolve(null);
+                    return;
+                }
+                resolve(data[CONFIG_SESSION_CACHE_KEY] as typeof ConfigManager.raw);
+            });
+        });
+    }
+
+    private static writeSessionCache(): void {
+        if (!__CHROMIUM_MV3__ || !chrome.storage?.session) {
+            return;
+        }
+        chrome.storage.session.set({[CONFIG_SESSION_CACHE_KEY]: {...ConfigManager.raw}}, () => {
+            void chrome.runtime.lastError;
+        });
+    }
+
     static async load(config?: LocalConfig): Promise<void> {
         if (!config) {
             await UserStorage.loadSettings();
             config = {
                 local: !UserStorage.settings.syncSitesFixes,
             };
+        }
+
+        // Fast path in MV3: load cached raw configs from RAM-only chrome.storage.session
+        // to avoid reading ~955 KB off disk on every Service Worker wake-up.
+        if (config.local) {
+            const cached = await ConfigManager.readSessionCache();
+            if (cached && cached.darkSites && cached.dynamicThemeFixes && cached.inversionFixes) {
+                ConfigManager.raw = {...cached};
+                ConfigManager.handleColorSchemes();
+                ConfigManager.handleDarkSites();
+                ConfigManager.handleDetectorHints();
+                ConfigManager.handleDynamicThemeFixes();
+                ConfigManager.handleInversionFixes();
+                ConfigManager.handleStaticThemes();
+                return;
+            }
         }
 
         await Promise.all([
@@ -187,6 +232,8 @@ export default class ConfigManager {
             ConfigManager.loadInversionFixes(config),
             ConfigManager.loadStaticThemes(config),
         ]).catch((err) => console.error('Fatality', err));
+
+        ConfigManager.writeSessionCache();
     }
 
     private static handleColorSchemes(): void {
@@ -203,7 +250,12 @@ export default class ConfigManager {
     private static handleDarkSites(): void {
         const $sites = ConfigManager.overrides.darkSites || ConfigManager.raw.darkSites;
         const templates = parseArray($sites!);
+        ConfigManager.DARK_SITES_TEMPLATES = templates;
         ConfigManager.DARK_SITES_INDEX = indexURLTemplateList(templates);
+    }
+
+    static getDarkSitesTemplates(): string[] {
+        return ConfigManager.DARK_SITES_TEMPLATES;
     }
 
     static handleDetectorHints(): void {

@@ -7,6 +7,10 @@ import {parseStaticThemes, formatStaticThemes} from '../generators/static-theme'
 import ConfigManager from './config-manager';
 import {logInfo} from './utils/log';
 
+declare const __CHROMIUM_MV3__: boolean;
+
+const DEVTOOLS_SESSION_CACHE_KEY = '__darkreader_devtools_overrides_session__';
+
 // TODO(bershanskiy): Add support for reads/writes of multiple keys at once for performance.
 // TODO(bershanskiy): Popup UI heeds only hasCustom*Fixes() and nothing else. Consider storing that data separately.
 interface DevToolsStorage {
@@ -49,6 +53,9 @@ class PersistentStorageWrapper implements DevToolsStorage {
 
     async set(key: string, value: string) {
         this.cache[key] = value;
+        if (__CHROMIUM_MV3__ && chrome.storage?.session) {
+            chrome.storage.session.remove(DEVTOOLS_SESSION_CACHE_KEY, () => void chrome.runtime.lastError);
+        }
         return new Promise<void>((resolve) => chrome.storage.local.set({[key]: value}, () => {
             if (chrome.runtime.lastError) {
                 console.error('Failed to write DevTools data', chrome.runtime.lastError);
@@ -59,6 +66,9 @@ class PersistentStorageWrapper implements DevToolsStorage {
 
     async remove(key: string) {
         this.cache[key] = null;
+        if (__CHROMIUM_MV3__ && chrome.storage?.session) {
+            chrome.storage.session.remove(DEVTOOLS_SESSION_CACHE_KEY, () => void chrome.runtime.lastError);
+        }
         return new Promise<void>((resolve) => chrome.storage.local.remove(key, () => {
             if (chrome.runtime.lastError) {
                 console.error('Failed to delete DevTools data', chrome.runtime.lastError);
@@ -112,6 +122,24 @@ export default class DevTools {
     private static KEY_STATIC = 'dev_static_themes';
 
     private static async loadConfigOverrides(): Promise<void> {
+        if (__CHROMIUM_MV3__ && chrome.storage?.session) {
+            const cached = await new Promise<Record<string, any> | null>((resolve) => {
+                chrome.storage.session.get(DEVTOOLS_SESSION_CACHE_KEY, (res) => {
+                    if (chrome.runtime.lastError || !res || !res[DEVTOOLS_SESSION_CACHE_KEY]) {
+                        resolve(null);
+                        return;
+                    }
+                    resolve(res[DEVTOOLS_SESSION_CACHE_KEY]);
+                });
+            });
+            if (cached) {
+                ConfigManager.overrides.detectorHints = cached.detectorHints || null;
+                ConfigManager.overrides.dynamicThemeFixes = cached.dynamicThemeFixes || null;
+                ConfigManager.overrides.inversionFixes = cached.inversionFixes || null;
+                ConfigManager.overrides.staticThemes = cached.staticThemes || null;
+                return;
+            }
+        }
         const [
             detectorHints,
             dynamicThemeFixes,
@@ -127,6 +155,16 @@ export default class DevTools {
         ConfigManager.overrides.dynamicThemeFixes = dynamicThemeFixes || null;
         ConfigManager.overrides.inversionFixes = inversionFixes || null;
         ConfigManager.overrides.staticThemes = staticThemes || null;
+        if (__CHROMIUM_MV3__ && chrome.storage?.session) {
+            chrome.storage.session.set({
+                [DEVTOOLS_SESSION_CACHE_KEY]: {
+                    detectorHints: ConfigManager.overrides.detectorHints,
+                    dynamicThemeFixes: ConfigManager.overrides.dynamicThemeFixes,
+                    inversionFixes: ConfigManager.overrides.inversionFixes,
+                    staticThemes: ConfigManager.overrides.staticThemes,
+                },
+            }, () => void chrome.runtime.lastError);
+        }
     }
 
     static applyFixes(type: DevFixType, text: string): Error | null {

@@ -19,6 +19,7 @@ async function patchManifest(platform, debug, watch, test) {
     }
     if (isMV3) {
         patched.browser_action = undefined;
+        patched.content_scripts = undefined;
     }
     if (debug) {
         patched.version = '1';

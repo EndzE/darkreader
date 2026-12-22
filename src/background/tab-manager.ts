@@ -21,6 +21,7 @@ interface TabManagerOptions {
     getConnectionMessage: (tabURl: string, url: string, isTopFrame: boolean, topFrameHasDarkTheme?: boolean) => Promise<MessageBGtoCS>;
     getTabMessage: (tabURL: string, url: string, isTopFrame: boolean) => MessageBGtoCS;
     onColorSchemeChange: (isDark: boolean) => void;
+    onDarkThemeDetected?: (tabURL: string) => void;
     waitUntilReady: () => Promise<void>;
 }
 
@@ -67,16 +68,18 @@ export default class TabManager {
     private static stateManager: StateManager<TabManagerState>;
     private static fileLoader: FileLoader | null = null;
     private static onColorSchemeChange: TabManagerOptions['onColorSchemeChange'];
+    private static onDarkThemeDetected: TabManagerOptions['onDarkThemeDetected'];
     private static getTabMessage: TabManagerOptions['getTabMessage'];
     private static waitUntilReady: TabManagerOptions['waitUntilReady'];
     private static ready = false;
     private static timestamp: TabManagerState['timestamp'];
     private static readonly LOCAL_STORAGE_KEY = 'TabManager-state';
 
-    static init({getConnectionMessage, onColorSchemeChange, getTabMessage, waitUntilReady}: TabManagerOptions): void {
+    static init({getConnectionMessage, onColorSchemeChange, onDarkThemeDetected, getTabMessage, waitUntilReady}: TabManagerOptions): void {
         TabManager.stateManager = new StateManager<TabManagerState>(TabManager.LOCAL_STORAGE_KEY, this, {tabs: {}, timestamp: 0}, logWarn);
         TabManager.tabs = {};
         TabManager.onColorSchemeChange = onColorSchemeChange;
+        TabManager.onDarkThemeDetected = onDarkThemeDetected;
         TabManager.getTabMessage = getTabMessage;
         TabManager.waitUntilReady = waitUntilReady;
 
@@ -212,6 +215,10 @@ export default class TabManager {
                 case MessageTypeCStoBG.DARK_THEME_DETECTED: {
                     const tabId = sender.tab!.id!;
                     const frames = TabManager.tabs[tabId];
+                    const detectedTabURL = frames?.[0]?.url || sender.tab?.url || sender.url;
+                    if (detectedTabURL && TabManager.onDarkThemeDetected) {
+                        TabManager.onDarkThemeDetected(detectedTabURL);
+                    }
                     if (!frames) {
                         break;
                     }
@@ -437,12 +444,24 @@ export default class TabManager {
         return tab && tab.url || 'about:blank';
     }
 
-    static async updateContentScript(options: {runOnProtectedPages: boolean}): Promise<void> {
+    static async updateContentScript(options: {runOnProtectedPages: boolean; shouldInjectURL?: (url: string) => boolean}): Promise<void> {
         (await queryTabs({discarded: false}))
             .filter((tab) => __CHROMIUM_MV3__ || options.runOnProtectedPages || canInjectScript(tab.url))
             .filter((tab) => !TabManager.tabs[tab.id!])
+            .filter((tab) => !options.shouldInjectURL || (Boolean(tab.url) && options.shouldInjectURL(tab.url!)))
             .forEach((tab) => {
                 if (__CHROMIUM_MV3__) {
+                    if (!canInjectScript(tab.url)) {
+                        return;
+                    }
+                    chrome.scripting.executeScript({
+                        target: {
+                            tabId: tab.id!,
+                            allFrames: true,
+                        },
+                        world: 'MAIN',
+                        files: ['/inject/proxy.js'],
+                    }, () => void chrome.runtime.lastError);
                     chrome.scripting.executeScript({
                         target: {
                             tabId: tab.id!,

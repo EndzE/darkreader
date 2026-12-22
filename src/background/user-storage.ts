@@ -10,7 +10,10 @@ import {readSyncStorage, readLocalStorage, writeSyncStorage, writeLocalStorage, 
 import {logWarn} from './utils/log';
 
 
+declare const __CHROMIUM_MV3__: boolean;
+
 const SAVE_TIMEOUT = 1000;
+const SETTINGS_SESSION_CACHE_KEY = '__darkreader_settings_session_cache__';
 
 export default class UserStorage {
     private static loadBarrier: PromiseBarrier<UserSettings, void>;
@@ -90,11 +93,43 @@ export default class UserStorage {
         });
     }
 
+    private static async readSessionCache(): Promise<UserSettings | null> {
+        if (!__CHROMIUM_MV3__ || !chrome.storage?.session) {
+            return null;
+        }
+        return new Promise((resolve) => {
+            chrome.storage.session.get(SETTINGS_SESSION_CACHE_KEY, (data) => {
+                if (chrome.runtime.lastError || !data || !data[SETTINGS_SESSION_CACHE_KEY]) {
+                    resolve(null);
+                    return;
+                }
+                resolve(data[SETTINGS_SESSION_CACHE_KEY] as UserSettings);
+            });
+        });
+    }
+
+    private static writeSessionCache(settings: Readonly<UserSettings>): void {
+        if (!__CHROMIUM_MV3__ || !chrome.storage?.session) {
+            return;
+        }
+        chrome.storage.session.set({[SETTINGS_SESSION_CACHE_KEY]: settings}, () => {
+            void chrome.runtime.lastError;
+        });
+    }
+
     private static async loadSettingsFromStorage(): Promise<UserSettings> {
         if (UserStorage.loadBarrier) {
             return await UserStorage.loadBarrier.entry();
         }
         UserStorage.loadBarrier = new PromiseBarrier();
+
+        // Fast path in MV3: read cached settings from RAM-only chrome.storage.session
+        // to avoid blocking Service Worker wake-ups on SSD LevelDB reads.
+        const sessionCached = await UserStorage.readSessionCache();
+        if (sessionCached) {
+            UserStorage.loadBarrier.resolve(sessionCached);
+            return sessionCached;
+        }
 
         let local = await readLocalStorage(DEFAULT_SETTINGS);
 
@@ -129,6 +164,7 @@ export default class UserStorage {
             UserStorage.migrateAutomationSettings(local);
             UserStorage.migrateBuiltInSVGFilterToCSSFilter(local);
             UserStorage.fillDefaults(local);
+            UserStorage.writeSessionCache(local);
             UserStorage.loadBarrier.resolve(local);
             return local;
         }
@@ -139,6 +175,7 @@ export default class UserStorage {
             local.syncSettings = false;
             UserStorage.set({syncSettings: false});
             UserStorage.saveSyncSetting(false);
+            UserStorage.writeSessionCache(local);
             UserStorage.loadBarrier.resolve(local);
             return local;
         }
@@ -150,6 +187,7 @@ export default class UserStorage {
         UserStorage.migrateBuiltInSVGFilterToCSSFilter($sync);
         UserStorage.fillDefaults($sync);
 
+        UserStorage.writeSessionCache($sync);
         UserStorage.loadBarrier.resolve($sync);
         return $sync;
     }
@@ -242,5 +280,6 @@ export default class UserStorage {
         }
 
         UserStorage.settings = updatedSettings;
+        UserStorage.writeSessionCache(updatedSettings);
     }
 }

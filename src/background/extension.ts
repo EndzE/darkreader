@@ -16,7 +16,9 @@ import {getActiveTab} from '../utils/tabs';
 import {isInTimeIntervalLocal, nextTimeInterval, isNightAtLocation, nextTimeChangeAtLocation, getDuration} from '../utils/time';
 import {isURLInList, getURLHostOrProtocol, isURLEnabled, isPDF} from '../utils/url';
 
+import AutoDarkCache from './auto-dark-cache';
 import ConfigManager from './config-manager';
+import ContentScriptManager from './content-script-manager';
 import DevTools from './devtools';
 import IconManager from './icon-manager';
 import type {ExtensionAdapter} from './messenger';
@@ -85,6 +87,7 @@ export class Extension {
             getConnectionMessage: Extension.getConnectionMessage,
             getTabMessage: Extension.getTabMessage,
             onColorSchemeChange: Extension.onColorSchemeChange,
+            onDarkThemeDetected: Extension.onDarkThemeDetected,
             waitUntilReady: Extension.waitUntilReady,
         });
 
@@ -249,6 +252,7 @@ export class Extension {
             ConfigManager.load({local: true}),
             Extension.MV3syncSystemColorStateManager(null),
             UserStorage.loadSettings(),
+            AutoDarkCache.load(),
         ]);
 
         if (UserStorage.settings.enableContextMenus && !Extension.registeredContextMenus) {
@@ -260,22 +264,36 @@ export class Extension {
                 }
             });
         }
-        if (UserStorage.settings.syncSitesFixes) {
-            await ConfigManager.load({local: false});
-        }
         Extension.updateAutoState();
         Extension.runWakeDetector();
         Extension.onAppToggle();
         logInfo('loaded', UserStorage.settings);
 
+        // Register/sync dynamic MV3 content scripts with excludeMatches before unblocking tabs
+        if (__CHROMIUM_MV3__) {
+            await Extension.syncMV3ContentScripts();
+        }
+
         if (__THUNDERBIRD__) {
             TabManager.registerMailDisplayScript();
         } else if (!__CHROMIUM_MV3__ || Extension.isFirstLoad) {
-            TabManager.updateContentScript({runOnProtectedPages: UserStorage.settings.enableForProtectedPages});
+            TabManager.updateContentScript({
+                runOnProtectedPages: UserStorage.settings.enableForProtectedPages,
+                shouldInjectURL: __CHROMIUM_MV3__ ? Extension.shouldInjectURL : undefined,
+            });
         }
 
         UserStorage.settings.fetchNews && Newsmaker.subscribe();
         Extension.startBarrier!.resolve();
+
+        // Refresh remote site fixes asynchronously in the background WITHOUT blocking startBarrier!
+        if (UserStorage.settings.syncSitesFixes) {
+            ConfigManager.load({local: false}).then(async () => {
+                if (__CHROMIUM_MV3__) {
+                    await Extension.syncMV3ContentScripts();
+                }
+            }).catch((err) => logWarn('Background remote config sync failed', err));
+        }
     }
 
     private static getMessengerAdapter(): ExtensionAdapter {
@@ -463,7 +481,9 @@ export class Extension {
         const documentId = TabManager.getTabDocumentId(tab);
         let isDarkThemeDetected = null;
         if (UserStorage.settings.detectDarkTheme) {
-            isDarkThemeDetected = TabManager.isTabDarkThemeDetected(tab);
+            const tabDetected = TabManager.isTabDarkThemeDetected(tab);
+            const cachedDetected = AutoDarkCache.hasURL(url) && !isURLInList(url, UserStorage.settings.enabledFor);
+            isDarkThemeDetected = Boolean(tabDetected || cachedDetected);
         }
         const id = tab && tab.id || null;
         return {
@@ -493,8 +513,41 @@ export class Extension {
         await Promise.all([
             Extension.stateManager!.loadState(),
             UserStorage.loadSettings(),
+            AutoDarkCache.load(),
         ]);
     }
+
+    private static shouldInjectURL = (url: string): boolean => {
+        if (!Extension.isExtensionSwitchedOn() || !UserStorage.settings) {
+            return false;
+        }
+        const tabInfo = Extension.getTabInfo(url);
+        const isDarkThemeDetected = UserStorage.settings.detectDarkTheme && AutoDarkCache.hasURL(url);
+        return isURLEnabled(url, UserStorage.settings, {...tabInfo, isDarkThemeDetected});
+    };
+
+    private static async syncMV3ContentScripts(): Promise<void> {
+        if (!__CHROMIUM_MV3__ || !UserStorage.settings) {
+            return;
+        }
+        await ContentScriptManager.syncContentScripts({
+            isEnabled: Extension.isExtensionSwitchedOn(),
+            settings: UserStorage.settings,
+            darkSites: ConfigManager.getDarkSitesTemplates(),
+            autoDarkHosts: AutoDarkCache.getHosts(),
+        });
+    }
+
+    private static onDarkThemeDetected = async (tabURL: string) => {
+        await Extension.loadData();
+        if (!UserStorage.settings.detectDarkTheme || isURLInList(tabURL, UserStorage.settings.enabledFor)) {
+            return;
+        }
+        const added = await AutoDarkCache.addURL(tabURL);
+        if (added && __CHROMIUM_MV3__) {
+            await Extension.syncMV3ContentScripts();
+        }
+    };
 
     private static onColorSchemeChange = async (isDark: boolean) => {
         if (Extension.wasLastColorSchemeDark === isDark) {
@@ -522,6 +575,16 @@ export class Extension {
         ) {
             Extension.wasEnabledOnLastCheck = isSwitchedOn;
             Extension.onAppToggle();
+            if (__CHROMIUM_MV3__) {
+                Extension.syncMV3ContentScripts().then(() => {
+                    if (isSwitchedOn) {
+                        TabManager.updateContentScript({
+                            runOnProtectedPages: UserStorage.settings.enableForProtectedPages,
+                            shouldInjectURL: Extension.shouldInjectURL,
+                        });
+                    }
+                });
+            }
             TabManager.sendMessage();
             Extension.reportChanges();
             Extension.stateManager!.saveState();
@@ -619,6 +682,9 @@ export class Extension {
         const darkThemeDetected = settings.enabledByDefault && settings.detectDarkTheme && tab.isDarkThemeDetected;
         if (!settings.enabledByDefault || isInDarkList || darkThemeDetected) {
             const toggledList = getToggledList(settings.enabledFor);
+            if (darkThemeDetected) {
+                await AutoDarkCache.removeURLOrHost(url);
+            }
             Extension.changeSettings({enabledFor: toggledList}, true);
             return;
         }
@@ -657,6 +723,15 @@ export class Extension {
     private static async onSettingsChanged(onlyUpdateActiveTab = false) {
         await Extension.loadData();
         Extension.wasEnabledOnLastCheck = Extension.isExtensionSwitchedOn();
+        if (__CHROMIUM_MV3__) {
+            await Extension.syncMV3ContentScripts();
+            if (Extension.isExtensionSwitchedOn()) {
+                await TabManager.updateContentScript({
+                    runOnProtectedPages: UserStorage.settings.enableForProtectedPages,
+                    shouldInjectURL: Extension.shouldInjectURL,
+                });
+            }
+        }
         TabManager.sendMessage(onlyUpdateActiveTab);
         Extension.saveUserSettings();
         Extension.reportChanges();
@@ -707,7 +782,11 @@ export class Extension {
     private static getTabMessage = (tabURL: string, url: string, isTopFrame: boolean, topFrameHasDarkTheme?: boolean): TabData => {
         const settings = UserStorage.settings;
         const tabInfo = Extension.getTabInfo(tabURL);
-        if (Extension.isExtensionSwitchedOn() && isURLEnabled(tabURL, settings, tabInfo) && !topFrameHasDarkTheme) {
+        const isDarkThemeDetected = Boolean(
+            topFrameHasDarkTheme ||
+            (settings.detectDarkTheme && AutoDarkCache.hasURL(tabURL) && !isURLInList(tabURL, settings.enabledFor))
+        );
+        if (Extension.isExtensionSwitchedOn() && isURLEnabled(tabURL, settings, {...tabInfo, isDarkThemeDetected}) && !topFrameHasDarkTheme) {
             const custom = settings.customThemes.find(({url: urlList}) => isURLInList(tabURL, urlList));
             const preset = custom ? null : settings.presets.find(({urls}) => isURLInList(tabURL, urls));
             let theme = custom ? custom.theme : preset ? preset.theme : settings.theme;

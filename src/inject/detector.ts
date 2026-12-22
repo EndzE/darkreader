@@ -187,7 +187,7 @@ export function runDarkThemeDetector(callback: (hasDarkTheme: boolean) => void, 
             callback(true);
             return;
         }
-        detectUsingHint(hint, () => callback(true));
+        detectUsingHint(hint, callback);
         return;
     }
 
@@ -228,18 +228,37 @@ export function stopDarkThemeDetector(): void {
     stopDetectingUsingHint();
 }
 
-let hintTargetObserver: MutationObserver;
-let hintMatchObserver: MutationObserver;
+let hintTargetObserver: MutationObserver | null = null;
+let hintMatchObserver: MutationObserver | null = null;
+let hintDomReadyListener: (() => void) | null = null;
 
-function detectUsingHint(hint: DetectorHint, success: () => void) {
+function detectUsingHint(hint: DetectorHint, callback: (hasDarkTheme: boolean) => void) {
     stopDetectingUsingHint();
 
     const matchSelector = (hint.match || []).join(', ');
+    let notifiedDark = false;
+    let notifiedLight = false;
+
+    const notifyDark = () => {
+        if (notifiedDark) {
+            return;
+        }
+        notifiedDark = true;
+        stopDetectingUsingHint();
+        callback(true);
+    };
+
+    const notifyLightIfNotDark = () => {
+        if (notifiedDark || notifiedLight) {
+            return;
+        }
+        notifiedLight = true;
+        callback(false);
+    };
 
     function checkMatch(target: Element) {
         if (target.matches?.(matchSelector)) {
-            stopDetectingUsingHint();
-            success();
+            notifyDark();
             return true;
         }
         return false;
@@ -252,7 +271,21 @@ function detectUsingHint(hint: DetectorHint, success: () => void) {
         }
         hintMatchObserver = new MutationObserver(() => checkMatch(target));
         hintMatchObserver.observe(target, {attributes: true});
+        if (document.readyState !== 'loading') {
+            notifyLightIfNotDark();
+        }
     }
+
+    const onDomReady = () => {
+        if (notifiedDark) {
+            return;
+        }
+        const t = document.querySelector(hint.target);
+        if (t && checkMatch(t)) {
+            return;
+        }
+        notifyLightIfNotDark();
+    };
 
     const target = document.querySelector(hint.target);
     if (target) {
@@ -266,10 +299,11 @@ function detectUsingHint(hint: DetectorHint, success: () => void) {
                 }
                 handledTargets.add(mutation.target);
                 if (mutation.target instanceof Element) {
-                    const target = mutation.target.querySelector(hint.target);
-                    if (target) {
-                        hintTargetObserver.disconnect();
-                        setupMatchObserver(target);
+                    const found = mutation.target.querySelector(hint.target);
+                    if (found) {
+                        hintTargetObserver?.disconnect();
+                        hintTargetObserver = null;
+                        setupMatchObserver(found);
                         break;
                     }
                 }
@@ -277,9 +311,24 @@ function detectUsingHint(hint: DetectorHint, success: () => void) {
         });
         hintTargetObserver.observe(document.documentElement, {childList: true, subtree: true});
     }
+
+    if (!notifiedDark && !notifiedLight) {
+        if (document.readyState === 'loading') {
+            hintDomReadyListener = onDomReady;
+            document.addEventListener('DOMContentLoaded', hintDomReadyListener, {once: true, passive: true});
+        } else {
+            onDomReady();
+        }
+    }
 }
 
 function stopDetectingUsingHint() {
     hintTargetObserver?.disconnect();
+    hintTargetObserver = null;
     hintMatchObserver?.disconnect();
+    hintMatchObserver = null;
+    if (hintDomReadyListener) {
+        document.removeEventListener('DOMContentLoaded', hintDomReadyListener);
+        hintDomReadyListener = null;
+    }
 }
