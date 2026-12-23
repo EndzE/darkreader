@@ -32,6 +32,8 @@ jobs:
     name: Sync upstream tag & build Chrome MV3
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      GH_REPO: ${{ github.repository }}
 
     steps:
       - name: Checkout perf-mv3
