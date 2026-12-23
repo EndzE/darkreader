@@ -1,0 +1,322 @@
+name: Sync Upstream Release & Build MV3
+
+on:
+  schedule:
+    # Check twice daily for new upstream v* release tags
+    - cron: '0 */12 * * *'
+  push:
+    branches:
+      - perf-mv3
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: 'Specific upstream tag to sync (leave empty for latest v* release)'
+        required: false
+        default: ''
+      force_release:
+        description: 'Rebuild and re-publish release even if already synced'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    name: Sync upstream tag & build Chrome MV3
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout perf-mv3
+        uses: actions/checkout@v4
+        with:
+          ref: perf-mv3
+          fetch-depth: 0
+
+      - name: Check latest upstream release tag
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.target_tag }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        run: |
+          set -euo pipefail
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/darkreader/darkreader.git
+          git fetch upstream --tags --quiet
+
+          if [ -n "$INPUT_TAG" ]; then
+            LATEST_TAG="$INPUT_TAG"
+          else
+            LATEST_TAG=$(git ls-remote --tags --refs https://github.com/darkreader/darkreader.git 'refs/tags/v*' \
+              | awk -F'/' '{print $3}' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -n 1)
+          fi
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "::error::Could not determine latest upstream release tag."
+            exit 1
+          fi
+
+          RELEASE_TAG="perf-${LATEST_TAG}"
+
+          if git merge-base --is-ancestor "refs/tags/${LATEST_TAG}" HEAD; then
+            ALREADY_MERGED="true"
+          else
+            ALREADY_MERGED="false"
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          else
+            RELEASE_EXISTS="false"
+          fi
+
+          if [ "$ALREADY_MERGED" = "true" ] && [ "$RELEASE_EXISTS" = "true" ] && [ "$FORCE_RELEASE" != "true" ]; then
+            SHOULD_RUN="false"
+            echo "Already synced and released for ${LATEST_TAG} (${RELEASE_TAG}). Nothing to do."
+          else
+            SHOULD_RUN="true"
+          fi
+
+          if [ "$ALREADY_MERGED" = "false" ]; then
+            NEEDS_MERGE="true"
+          else
+            NEEDS_MERGE="false"
+          fi
+
+          {
+            echo "latest_tag=${LATEST_TAG}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "already_merged=${ALREADY_MERGED}"
+            echo "release_exists=${RELEASE_EXISTS}"
+            echo "needs_merge=${NEEDS_MERGE}"
+            echo "should_run=${SHOULD_RUN}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Upstream tag: ${LATEST_TAG} | merged=${ALREADY_MERGED} | release_exists=${RELEASE_EXISTS} | should_run=${SHOULD_RUN}"
+
+      - name: Merge upstream tag
+        id: merge
+        if: steps.check.outputs.should_run == 'true' && steps.check.outputs.needs_merge == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git merge --no-commit --no-ff "refs/tags/${LATEST_TAG}"; then
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+
+            echo "::error::Merge conflict while syncing upstream ${LATEST_TAG}."
+            echo "Conflicting files:"
+            echo "$CONFLICTS"
+
+            {
+              echo "### Upstream Sync Conflict: \`${LATEST_TAG}\`"
+              echo ""
+              echo "Automatic merge failed on the following files:"
+              echo '```'
+              echo "$CONFLICTS"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            ISSUE_TITLE="Upstream sync failed: ${LATEST_TAG}"
+            EXISTING=$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number' || true)
+            if [ -z "$EXISTING" ]; then
+              BODY=$(cat <<EOF
+          Automatic merge of upstream \`${LATEST_TAG}\` into \`perf-mv3\` failed with merge conflicts.
+
+          ### Conflicting files
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          ### How to resolve locally
+          \`\`\`powershell
+          git fetch upstream --tags
+          git checkout perf-mv3
+          git pull origin perf-mv3
+          git merge ${LATEST_TAG}
+          # Resolve conflicts (see AGENTS.md conflict rules), then verify:
+          bun install
+          bunx tsc -p src/tsconfig.json --noEmit
+          bunx jest --config=tests/unit/jest.config.mjs
+          bun tasks/cli.js build --release --chrome-mv3
+          git commit
+          git push origin perf-mv3
+          \`\`\`
+
+          Once you push \`perf-mv3\`, this workflow will automatically rebuild, publish \`perf-${LATEST_TAG}\`, and close this issue.
+
+          Failed run: ${RUN_URL}
+          EOF
+              )
+              gh issue create --title "$ISSUE_TITLE" --body "$BODY"
+            else
+              echo "Issue #${EXISTING} already open for ${LATEST_TAG}."
+            fi
+
+            exit 1
+          fi
+
+          # Keep .github/workflows pinned to HEAD so GITHUB_TOKEN can always push
+          # even if upstream modifies its own CI workflows.
+          git rm -rf --quiet .github/workflows
+          git checkout HEAD -- .github/workflows
+
+          git commit -m "Sync upstream ${LATEST_TAG}"
+
+      - name: Setup Bun
+        if: steps.check.outputs.should_run == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        if: steps.check.outputs.should_run == 'true'
+        run: bun install
+
+      - name: TypeScript typecheck
+        if: steps.check.outputs.should_run == 'true'
+        run: bunx tsc -p src/tsconfig.json --noEmit
+
+      - name: Run unit tests
+        if: steps.check.outputs.should_run == 'true'
+        run: bunx jest --config=tests/unit/jest.config.mjs
+
+      - name: Build Chrome MV3 release
+        if: steps.check.outputs.should_run == 'true'
+        run: bun tasks/cli.js build --release --chrome-mv3
+
+      - name: Verify MV3 fork invariants
+        if: steps.check.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+
+          MANIFEST="build/release/chrome-mv3/manifest.json"
+          test -f "$MANIFEST"
+
+          if grep -q '"content_scripts"' "$MANIFEST"; then
+            echo "::error::Invariant failed: static content_scripts found in ${MANIFEST}"
+            exit 1
+          fi
+
+          bun -e "$(cat <<'JS'
+          import {toChromeMatchPatterns} from './src/background/content-script-manager.ts';
+          import fs from 'fs';
+          const lines = fs.readFileSync('src/config/dark-sites.config', 'utf8')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const re = /^(\*|https?):\/\/(\*|\*\.[a-z0-9-]+(\.[a-z0-9-]+)*|[a-z0-9-]+(\.[a-z0-9-]+)*)\/.*$/i;
+          const bad = [];
+          for (const l of lines) {
+            for (const p of toChromeMatchPatterns(l)) {
+              if (!re.test(p)) bad.push(p);
+            }
+          }
+          console.log({lines: lines.length, invalid: bad.length, bad: bad.slice(0, 5)});
+          if (bad.length) process.exit(1);
+          JS
+          )"
+
+      - name: Package drag-and-drop chrome-mv3 zip
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ZIP_NAME="darkreader-chrome-mv3-${RELEASE_TAG}.zip"
+          rm -f "build/release/${ZIP_NAME}"
+          (cd build/release && zip -rq "${ZIP_NAME}" chrome-mv3)
+          echo "Packaged build/release/${ZIP_NAME}:"
+          unzip -l "build/release/${ZIP_NAME}" | head -n 25
+
+      - name: Push branch and publish GitHub Release
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+          NEEDS_MERGE: ${{ steps.check.outputs.needs_merge }}
+          RELEASE_EXISTS: ${{ steps.check.outputs.release_exists }}
+        run: |
+          set -euo pipefail
+
+          if [ "$NEEDS_MERGE" = "true" ]; then
+            git push origin perf-mv3
+          fi
+
+          ZIP_PATH="build/release/darkreader-chrome-mv3-${RELEASE_TAG}.zip"
+
+          if [ "$RELEASE_EXISTS" = "true" ]; then
+            gh release delete "$RELEASE_TAG" --cleanup-tag --yes
+          fi
+
+          NOTES=$(cat <<EOF
+          Automated MV3 performance fork build synced to upstream [\`${LATEST_TAG}\`](https://github.com/darkreader/darkreader/releases/tag/${LATEST_TAG}).
+
+          ### How to update your unpacked extension
+          1. Download \`darkreader-chrome-mv3-${RELEASE_TAG}.zip\`.
+          2. Drag and drop the \`chrome-mv3\` folder from the zip into your unpacked extension's parent folder (replace existing files).
+          3. Open \`brave://extensions\` (or \`chrome://extensions\`) and click **Reload**.
+
+          ### Verified checks
+          - TypeScript check (\`tsc --noEmit\`)
+          - Unit tests (\`jest\`)
+          - No static \`content_scripts\` in MV3 \`manifest.json\`
+          - Zero invalid Chrome match patterns from \`dark-sites.config\`
+          EOF
+          )
+
+          gh release create "$RELEASE_TAG" "$ZIP_PATH" \
+            --target perf-mv3 \
+            --title "Dark Reader MV3 Perf (${LATEST_TAG})" \
+            --notes "$NOTES"
+
+          # Auto-close any open failure issue for this tag
+          ISSUE_TITLE="Upstream sync failed: ${LATEST_TAG}"
+          EXISTING=$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number' || true)
+          if [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --comment "Resolved and published release \`${RELEASE_TAG}\`."
+          fi
+
+      - name: Report build or verification failure
+        if: failure() && steps.check.outputs.should_run == 'true' && steps.merge.outcome != 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ISSUE_TITLE="Upstream sync failed: ${LATEST_TAG}"
+          EXISTING=$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number' || true)
+          if [ -z "$EXISTING" ]; then
+            BODY=$(cat <<EOF
+          Upstream \`${LATEST_TAG}\` merged cleanly, but TypeScript checks, unit tests, MV3 build, or fork invariant checks failed.
+
+          Nothing was pushed to \`perf-mv3\` and no release was published.
+
+          Inspect the failed workflow run: ${RUN_URL}
+          EOF
+            )
+            gh issue create --title "$ISSUE_TITLE" --body "$BODY"
+          else
+            echo "Issue #${EXISTING} already open for ${LATEST_TAG}."
+          fi
